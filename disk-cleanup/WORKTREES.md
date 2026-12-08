@@ -69,6 +69,15 @@ Check associated runs, processes, cwd, open files, previews, development servers
 builds, media workers, and simulator sessions. Both application/task state and OS
 evidence must establish inactivity. An open-file command failure is uncertainty.
 
+**Settled-owner work.** When every owning chat is settled, archived or deleted,
+local work doesn't keep the checkout. Switch it to a local branch named
+`do-not-merge/<branch or folder name>` (add a suffix if the name exists) and
+commit every change that is not ignored, with hooks off. Never push it. Verify the
+branch points at that commit, then continue with step 3: the local
+`do-not-merge/*` branch counts as recovery for this check. Skip the save and keep
+the checkout if a merge, rebase or cherry-pick is in progress, it has submodules,
+or any process uses it.
+
 Completion: recorded HEAD, clean tracked/untracked status, verified recovery,
 registration, and no active association.
 
