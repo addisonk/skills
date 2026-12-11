@@ -5,8 +5,12 @@ description: Audit disk usage, reclaim disposable files, or set up recurring dis
 
 # Disk cleanup
 
-For installation or schedule changes, follow [Setup](SETUP.md). For an audit or
-cleanup, follow the checklist below. Resolve references from this skill's folder.
+For installation or schedule changes, follow [Setup](SETUP.md). For routine
+recurring runs on macOS, prefer the deterministic runner
+[scripts/disk_cleanup.py](scripts/disk_cleanup.py) under `launchd` (escalating
+to an agent thread only when an alert, blocker, or failure fires). For an
+interactive audit, alert investigation, or unscripted categories, follow the
+checklist below. Resolve references from this skill's folder.
 
 Use read-only mode for an audit. For authorized cleanup, remove eligible items
 at any free-space level. Use the alert threshold only when deciding whether

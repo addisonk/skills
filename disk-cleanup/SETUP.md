@@ -54,6 +54,13 @@ Set a bounded backup limit and free-space reserve based on current headroom;
 record them before retirement. If required backups exceed either limit, preserve
 the checkout. Keep all prior recovery folders and receipts.
 
+For the deterministic runner [scripts/disk_cleanup.py](scripts/disk_cleanup.py),
+save a companion private JSON config beside `machine.md` (for example
+`~/.config/disk-cleanup/config.json`, mode `0600`, metadata only) containing the
+exact `host`, `volume`, roots, `protectedPaths`/`protectedPathSubstrings`,
+limits, thresholds, optional `testAttachments.policyPath`, and optional
+`notifications.t3` escalation target (`bin`, `threadId`).
+
 Completion: the saved configuration contains metadata only, is owner-readable/
 writable, and can be read by the scheduler on this physical host. Check dated
 exceptions against current authorized policy; an obsolete blanket exclusion can
@@ -72,11 +79,39 @@ the actual installed SKILL.md and its sibling references are readable on each
 machine. An installation on one Mac is not an installation on another. Respect
 agent skill allowlists instead of exposing an entire library incidentally.
 
-Use the scheduler's supported create/update action. Update a matching existing
-schedule in place; create one only when authorized and none exists. Preserve its
-execution host, owning chat, status, cadence, and notification settings unless
-explicitly changing them. A remote schedule must be updated on its actual host;
-an unverified controller-side card is not proof of success.
+### Preferred: deterministic runner on macOS (`launchd`) + wake-on-alert
+
+Rather than waking an LLM every 30 minutes for no-op checks, run
+[scripts/disk_cleanup.py](scripts/disk_cleanup.py) from a background macOS
+`launchd` LaunchAgent via [scripts/install_launchd.py](scripts/install_launchd.py):
+
+```sh
+# 1. Verify read-only inspection first
+/usr/bin/python3 /path/to/disk-cleanup/scripts/disk_cleanup.py \
+  --config ~/.config/disk-cleanup/config.json
+
+# 2. Install and load the 30-minute background LaunchAgent
+/usr/bin/python3 /path/to/disk-cleanup/scripts/install_launchd.py \
+  --config ~/.config/disk-cleanup/config.json \
+  --script /path/to/disk-cleanup/scripts/disk_cleanup.py \
+  --interval 1800 --load
+```
+
+The runner uses an exclusive `flock` overlap guard, validates `host == hostname`
+before any mutation, logs compact entries to `runs.jsonl`, deduplicates alerts
+in `alert-state.json`, and wakes the configured T3 thread via `t3 thread send`
+only when a new alert, blocker, or failure needs investigation. Pause or remove
+any polling LLM scheduled task for disk cleanup on the same host so exactly one
+recurring job runs.
+
+### Fallback: agent-scheduled prompt
+
+When a local `launchd`/script runner is unavailable, use the scheduler's
+supported create/update action. Update a matching existing schedule in place;
+create one only when authorized and none exists. Preserve its execution host,
+owning chat, status, cadence, and notification settings unless explicitly
+changing them. A remote schedule must be updated on its actual host; an
+unverified controller-side card is not proof of success.
 
 Use a short scheduled prompt that loads the installed skill at run time:
 
