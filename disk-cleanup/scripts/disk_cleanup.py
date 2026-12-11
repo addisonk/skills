@@ -217,10 +217,10 @@ def du_kib(path: Path, timeout: int = 180) -> Optional[int]:
     if not path.exists() or path.is_symlink():
         return None
     rc, out, _ = run_cmd(["du", "-sk", str(path)], timeout=timeout)
-    if rc != 0 or not out.strip():
+    if rc not in (0, 1) or not out.strip():
         return None
     try:
-        return int(out.split()[0])
+        return int(out.splitlines()[-1].split()[0])
     except (ValueError, IndexError):
         return None
 
@@ -546,6 +546,36 @@ def is_generated_ignored(rel: str) -> bool:
     return False
 
 
+def is_forbidden_ignored(rel: str) -> bool:
+    """Return True if an ignored path represents a protected deliverable/artifact.
+
+    Third-party files inside node_modules follow the generated-dependency rule.
+    Local Debug/Intermediates.noindex .dSYM files inside DerivedData or ios/build
+    are regenerable build caches; archives, .ipa/.apk, .xcresult, test-results,
+    and standalone/release .dSYM bundles remain strictly protected.
+    """
+    segs = rel.rstrip("/").lower().split("/")
+    if "node_modules" in segs:
+        return False
+    always_forbid_exts = (".ipa", ".apk", ".xcarchive", ".xcresult")
+    if any(seg.endswith(always_forbid_exts) for seg in segs) or any(s in FORBID_DIR_NAMES for s in segs):
+        return True
+    if any(seg.endswith(".dsym") for seg in segs):
+        in_build_cache = (
+            "deriveddata" in segs
+            or ("ios" in segs and "build" in segs)
+            or (len(segs) >= 3 and segs[0] == "build" and segs[2] == "build")
+        )
+        is_debug_or_intermediate = (
+            "intermediates.noindex" in segs
+            or any(seg.startswith("debug") for seg in segs)
+        )
+        if in_build_cache and is_debug_or_intermediate:
+            return False
+        return True
+    return False
+
+
 def plan_ignored_files(checkout: Path) -> Dict[str, Any]:
     rc, out, err = run_cmd(
         ["git", "-C", str(checkout), "ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
@@ -570,8 +600,7 @@ def plan_ignored_files(checkout: Path) -> Dict[str, Any]:
     for rel in files:
         full = checkout / rel
         lower = rel.lower()
-        segs = lower.split("/")
-        if any(seg.endswith(FORBID_EXTS) for seg in segs) or any(s in FORBID_DIR_NAMES for s in segs):
+        if is_forbidden_ignored(rel):
             res["forbidden"].append(rel)
         try:
             st = os.lstat(full)
@@ -1466,6 +1495,56 @@ def run_pnpm_store(
     return out
 
 
+def run_npm_cache(
+    config: Dict[str, Any],
+    procs: List[Tuple[str, str]],
+    apply: bool,
+    env: Dict[str, str],
+    du_timeout: int,
+) -> Dict[str, Any]:
+    npm_cfg = config.get("npm") or {}
+    cache_path = expand(npm_cfg.get("cachePath") or "~/.npm/_cacache")
+    min_bytes = int(npm_cfg.get("minCacheBytes", 512 * 1024 * 1024))
+    out: Dict[str, Any] = {
+        "cache_path": str(cache_path),
+        "size_bytes": None,
+        "clean_enabled": bool(npm_cfg.get("cleanCache", False)),
+        "cleaned": False,
+    }
+    if not cache_path.exists():
+        out["status"] = "absent"
+        return out
+    kib = du_kib(cache_path, timeout=du_timeout)
+    size_bytes = kib * 1024 if kib is not None else None
+    out["size_bytes"] = size_bytes
+    if not out["clean_enabled"]:
+        out["status"] = "inventory_only"
+        return out
+    if size_bytes is None or size_bytes < min_bytes:
+        out["status"] = "below_threshold"
+        return out
+    if any_pkg_install_running(procs):
+        out["status"] = "skipped_active_install"
+        return out
+    if not apply:
+        out["status"] = "eligible_for_clean"
+        return out
+
+    vol = config.get("volume", "/System/Volumes/Data")
+    f0, _ = df_volume_kib(vol)
+    rc, stdout, stderr = run_cmd(["npm", "cache", "clean", "--force"], cwd=str(Path.home()), timeout=300, env=env)
+    f1, _ = df_volume_kib(vol)
+    if rc != 0:
+        out["status"] = "failed"
+        out["error"] = (stderr or stdout).strip()[:200]
+        return out
+    out["status"] = "cleaned"
+    out["cleaned"] = True
+    if f0 is not None and f1 is not None:
+        out["df_delta_bytes"] = (f1 - f0) * 1024
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Safe tree validation helpers for caches & agent scratch folders
 # ---------------------------------------------------------------------------
@@ -2206,7 +2285,11 @@ def evaluate_alerts(
         if sz < thresholds["largeCheckoutBytes"]:
             continue
         prev = notified_checkouts.get(path)
-        blocker_sig = "|".join(sorted(wt.get("blockers") or []))
+        norm_blockers = [
+            re.sub(r"^dirty/untracked \(\d+ entries\)$", "dirty/untracked", str(b))
+            for b in (wt.get("blockers") or [])
+        ]
+        blocker_sig = "|".join(sorted(set(norm_blockers)))
         should_flag = (
             prev is None
             or (sz - prev.get("size_bytes", 0)) >= thresholds["largeCheckoutGrowthBytes"]
@@ -2306,10 +2389,10 @@ def notify_t3_thread(
     t3_notif = (config.get("notifications") or {}).get("t3") or {}
     if not t3_notif.get("enabled"):
         return False, "t3 notification disabled"
-    thread_id = t3_notif.get("threadId")
     t3_bin = expand(t3_notif.get("bin", "~/.t3/bin/t3"))
-    if not thread_id or not t3_bin.exists():
-        return False, f"t3 binary or threadId missing ({t3_bin})"
+    mode = t3_notif.get("mode", "send")
+    if not t3_bin.exists():
+        return False, f"t3 binary missing ({t3_bin})"
 
     free_after = run_record.get("free_kib_after")
     free_str = f"{free_after / 1048576:.2f} GiB" if isinstance(free_after, int) else "unknown"
@@ -2322,9 +2405,20 @@ def notify_t3_thread(
         f"Inspect `{config.get('recordPath', '~/.config/disk-cleanup/runs.jsonl')}` for full run metadata. "
         f"Investigate or explain the next safe step for the user, and leave this thread unsettled so it stays visible."
     )
-    rc, _, err = run_cmd([str(t3_bin), "thread", "send", thread_id, payload], timeout=60, env=env)
+    if mode == "start":
+        project_id = t3_notif.get("projectId")
+        if not project_id:
+            return False, "t3 notification mode=start requires projectId"
+        title = t3_notif.get("title") or f"Disk cleanup alert ({run_record.get('host')})"
+        cmd = [str(t3_bin), "thread", "start", "--title", title, str(project_id), payload]
+    else:
+        thread_id = t3_notif.get("threadId")
+        if not thread_id:
+            return False, "t3 threadId missing"
+        cmd = [str(t3_bin), "thread", "send", str(thread_id), payload]
+    rc, _, err = run_cmd(cmd, timeout=60, env=env)
     if rc != 0:
-        return False, f"t3 thread send failed (rc={rc}): {err.strip()[:160]}"
+        return False, f"t3 thread {mode} failed (rc={rc}): {err.strip()[:160]}"
     return True, "sent"
 
 
@@ -2440,10 +2534,15 @@ def execute_run(config_path: Path, apply: bool, notify: bool) -> Dict[str, Any]:
                 else:
                     retained_worktrees.append(res)
 
-        # 2. Codex worktrees
+        # 2. Codex worktrees (managed + configured automation worktree globs)
         codex_non_git: List[Dict[str, str]] = []
-        if codex_cfg.get("enabled", True) and codex_cfg.get("worktreesRoots") and codex_db_err is None:
-            cx_roots = [expand(r) for r in codex_cfg["worktreesRoots"]]
+        if codex_cfg.get("enabled", True) and codex_db_err is None:
+            cx_roots = [expand(r) for r in codex_cfg.get("worktreesRoots") or []]
+            for pat in codex_cfg.get("automationWorktreeRoots") or []:
+                for match in sorted(glob.glob(os.path.expanduser(pat))):
+                    mp = Path(match)
+                    if mp.is_dir() and not mp.is_symlink():
+                        cx_roots.append(mp)
             cx_dirs, codex_non_git = discover_checkout_dirs(cx_roots)
             cx_recov = expand(codex_cfg.get("recoveryRoot", "~/.codex/worktree-recovery"))
             for wt in cx_dirs:
@@ -2470,12 +2569,20 @@ def execute_run(config_path: Path, apply: bool, notify: bool) -> Dict[str, Any]:
         elif ta_res.get("removed", 0) > 0:
             removed.append({"category": "test_attachments", **ta_res})
 
-        # 4. Package store (pnpm)
+        # 4. Package stores (pnpm + npm)
         pnpm_res = run_pnpm_store(config, procs, effective_apply, env, limits["duTimeoutSeconds"])
         if pnpm_res.get("status") == "failed":
             failures.append({"category": "pnpm", **pnpm_res})
         elif pnpm_res.get("pruned"):
             removed.append({"category": "pnpm", **pnpm_res})
+
+        npm_res = run_npm_cache(config, procs, effective_apply, env, limits["duTimeoutSeconds"])
+        if npm_res.get("status") == "failed":
+            failures.append({"category": "npm", **npm_res})
+        elif npm_res.get("cleaned"):
+            removed.append({"category": "npm", **npm_res})
+        elif npm_res.get("status") == "eligible_for_clean":
+            eligible_preview.append({"category": "npm", **npm_res})
 
         # 5. Agent scratch folders under ~/.cache
         agent_cache_res = run_agent_cache_folders(config, limits, effective_apply)
@@ -2568,6 +2675,7 @@ def execute_run(config_path: Path, apply: bool, notify: bool) -> Dict[str, Any]:
             "verified_reclaimed_bytes": verified_reclaimed,
             "test_attachments": ta_res,
             "pnpm": pnpm_res,
+            "npm": npm_res,
             "retained_worktree_count": len(retained_worktrees),
             "retained_worktrees": [
                 {

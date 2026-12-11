@@ -524,6 +524,91 @@ class DiskCleanupRunnerTest(unittest.TestCase):
         self.assertIn("--notify", plist["ProgramArguments"])
         self.assertIn("/Users/test/.t3/bin", plist["EnvironmentVariables"]["PATH"])
 
+    def test_generated_node_modules_and_debug_dsyms_do_not_block_but_release_and_xcresult_do(self):
+        # Third-party dSYM & test-results inside node_modules follow generated-dependency rule
+        self.assertFalse(dc.is_forbidden_ignored("node_modules/.pnpm/pkg/SDWebImage.framework.dSYM/Contents/Info.plist"))
+        self.assertFalse(dc.is_forbidden_ignored("node_modules/cytoscape/test-results/.last-run.json"))
+        # Local Debug / Intermediates.noindex dSYMs inside DerivedData or ios/build are regenerable
+        self.assertFalse(dc.is_forbidden_ignored("apps/mobile/ios/build/Build/Products/Debug-iphonesimulator/App.app.dSYM/Contents/Info.plist"))
+        self.assertFalse(dc.is_forbidden_ignored("DerivedData/Build/Intermediates.noindex/ArchiveIntermediates/App/Release-iphoneos/App.app.dSYM/Info.plist"))
+        self.assertFalse(dc.is_forbidden_ignored("build/DerivedData/Build/Products/Debug/Autoupdate.dSYM/Contents/Info.plist"))
+        # Protected deliverables remain strictly forbidden
+        self.assertTrue(dc.is_forbidden_ignored("DerivedData/Build/Products/Release-iphoneos/App.app.dSYM/Contents/Info.plist"))
+        self.assertTrue(dc.is_forbidden_ignored("exports/App.app.dSYM/Contents/Info.plist"))
+        self.assertTrue(dc.is_forbidden_ignored("DerivedData/Logs/Test/run.xcresult/Info.plist"))
+        self.assertTrue(dc.is_forbidden_ignored("DerivedData/Build/App.ipa"))
+        self.assertTrue(dc.is_forbidden_ignored("exports/App.xcarchive/Info.plist"))
+        self.assertTrue(dc.is_forbidden_ignored("test-results/report.xml"))
+
+    def test_dirty_count_changes_do_not_realert_large_checkout(self):
+        thresholds = dict(dc.DEFAULT_THRESHOLDS)
+        state = {"active": {}, "notified_checkouts": {}, "last_recovery_bytes": 0, "last_scheduled_counts": {}}
+
+        def mk_rec(blockers):
+            return {
+                "free_kib_after": 35 * 1024 * 1024,
+                "verified_reclaimed_bytes": 0,
+                "removed": [],
+                "retained_worktrees": [{
+                    "path": "/Users/test/.codex/worktrees/ab12/repo",
+                    "tool": "codex",
+                    "size_bytes": 4 * 1024**3,
+                    "blockers": blockers,
+                    "owners": {"titles": ["demo"]},
+                }],
+                "inventory": {"recovery_total_bytes": 0, "orphaned_simulator_assets": [], "scheduled_worktree_tasks": []},
+                "blockers": [],
+                "failures": [],
+            }
+
+        a1, state = dc.evaluate_alerts(mk_rec(["Codex owner not stale (<3d)", "dirty/untracked (4 entries)"]), None, state, thresholds)
+        self.assertEqual(len(a1), 1)
+        # Entry count changing 4 -> 2 should NOT re-alert
+        a2, state = dc.evaluate_alerts(mk_rec(["Codex owner not stale (<3d)", "dirty/untracked (2 entries)"]), None, state, thresholds)
+        self.assertEqual(a2, [])
+        # Clearing dirty completely IS a material blocker change -> alerts once
+        a3, state = dc.evaluate_alerts(mk_rec(["Codex owner not stale (<3d)"]), None, state, thresholds)
+        self.assertEqual(len(a3), 1)
+
+    def test_codex_automation_worktree_roots_retired(self):
+        wt = self.home / ".codex/automations/doc-pass/worktrees/repo-a"
+        make_repo_with_worktree(self.root / "git_auto", wt, branch="codex/doc-pass")
+        old_t = time.time() - 5 * 86400
+        gitdir = Path(git(wt, "rev-parse", "--absolute-git-dir"))
+        for mf in ("HEAD", "index", "logs/HEAD"):
+            p = gitdir / mf
+            if p.exists():
+                os.utime(p, (old_t, old_t))
+        con = create_codex_db(self.home / ".codex/state_5.sqlite")
+        con.close()
+        cfg_path = self.write_config({
+            "t3": {"enabled": False},
+            "codex": {
+                "enabled": True,
+                "worktreesRoots": [str(self.home / ".codex/worktrees")],
+                "automationWorktreeRoots": [str(self.home / ".codex/automations/*/worktrees")],
+                "recoveryRoot": str(self.home / ".codex/worktree-recovery"),
+                "dbPath": str(self.home / ".codex/state_5.sqlite"),
+            },
+        })
+        res = dc.execute_run(cfg_path, apply=True, notify=False)
+        self.assertFalse(wt.exists())
+        self.assertEqual(len(res["removed"]), 1)
+
+    def test_du_kib_tolerates_partial_permission_exit_code_1(self):
+        with mock.patch.object(dc, "run_cmd", return_value=(1, "12345\t/some/dir\n", "du: Operation not permitted")):
+            self.assertEqual(dc.du_kib(self.home), 12345)
+
+    def test_npm_cache_clean_respects_threshold_and_active_installs(self):
+        cache_dir = self.home / ".npm/_cacache"
+        cache_dir.mkdir(parents=True)
+        cfg = {"volume": str(self.root), "npm": {"cleanCache": True, "cachePath": str(cache_dir), "minCacheBytes": 1000}}
+        with mock.patch.object(dc, "du_kib", return_value=2):
+            res_busy = dc.run_npm_cache(cfg, [("npm", "npm install foo")], True, {}, 30)
+            self.assertEqual(res_busy["status"], "skipped_active_install")
+            res_dry = dc.run_npm_cache(cfg, [], False, {}, 30)
+            self.assertEqual(res_dry["status"], "eligible_for_clean")
+
 
 if __name__ == "__main__":
     unittest.main()
