@@ -29,6 +29,7 @@ import subprocess
 import sys
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import unquote, urlparse
 
 
 DEFAULT_LIMITS = {
@@ -1272,11 +1273,20 @@ def inspect_and_retire_worktree(
     rc_wl2, wl2_out, _ = run_cmd(["git", "-C", str(common_repo), "worktree", "list", "--porcelain"], timeout=60)
     still_reg = f"worktree {real}" in wl2_out.splitlines()
 
+    before_refs = dict(ln.split(" ", 1) for ln in br_before.splitlines() if " " in ln)
+    after_refs = dict(ln.split(" ", 1) for ln in br_after.splitlines() if " " in ln)
+    no_ref_deleted = set(before_refs.keys()).issubset(set(after_refs.keys()))
+    own_branch = save_branch or branch
+    own_branch_ok = (
+        own_branch is None
+        or after_refs.get(f"refs/heads/{own_branch}") == head
+    )
+
     rec["status"] = "removed"
     rec["recovery"] = recovery_ev
     rec["absent"] = not checkout.exists()
     rec["still_registered"] = still_reg
-    rec["branch_refs_intact"] = (rc_br2 == 0 and br_before == br_after)
+    rec["branch_refs_intact"] = (rc_br2 == 0 and no_ref_deleted and own_branch_ok)
     rec["generated_files_discarded"] = ig_plan["gen_files"]
     rec["backup"] = backup_info
     if free_before_kib is not None and free_after_kib is not None:
@@ -2136,39 +2146,68 @@ def inventory_claude_subagent_worktrees(projects_root: Optional[Path], du_timeou
     return found
 
 
-def inventory_orphaned_simulator_assets(du_timeout: int) -> List[Dict[str, Any]]:
-    assets_glob = "/System/Library/AssetsV2/com_apple_MobileAsset_*SimulatorRuntime/*.asset"
-    asset_paths = sorted(glob.glob(assets_glob))
+def extract_plist_path(val: Any) -> Optional[str]:
+    """Extract a normalized POSIX path from a plain string or NSURL dict in images.plist."""
+    raw: Optional[str] = None
+    if isinstance(val, str):
+        raw = val
+    elif isinstance(val, dict) and isinstance(val.get("relative"), str):
+        raw = val["relative"]
+    if not raw:
+        return None
+    if raw.startswith("file://"):
+        raw = unquote(urlparse(raw).path)
+    cleaned = raw.rstrip("/")
+    return cleaned or None
+
+
+def inventory_orphaned_simulator_assets(
+    du_timeout: int,
+    images_plist: Path = Path("/Library/Developer/CoreSimulator/Images/images.plist"),
+    asset_paths: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    if asset_paths is None:
+        assets_glob = "/System/Library/AssetsV2/com_apple_MobileAsset_*SimulatorRuntime/*.asset"
+        asset_paths = sorted(glob.glob(assets_glob))
     if not asset_paths:
         return []
-    images_plist = Path("/Library/Developer/CoreSimulator/Images/images.plist")
     registered: Set[str] = set()
     if images_plist.exists():
         try:
             pdata = plistlib.loads(images_plist.read_bytes())
             for img in pdata.get("images", []):
-                p = img.get("path")
-                if isinstance(p, str):
-                    registered.add(os.path.realpath(p))
-                    registered.add(p)
+                if not isinstance(img, dict):
+                    continue
+                for field in ("path", "sourceURL", "sourceParentBundleMountURL"):
+                    p = extract_plist_path(img.get(field))
+                    if p:
+                        registered.add(os.path.realpath(p))
+                        registered.add(p)
         except Exception:
             return []
     orphans: List[Dict[str, Any]] = []
     for ap in asset_paths:
-        real_ap = os.path.realpath(ap)
-        if any(reg == ap or reg == real_ap or reg.startswith(real_ap + "/") for reg in registered):
+        ap_clean = ap.rstrip("/")
+        real_ap = os.path.realpath(ap_clean)
+        if any(
+            reg == ap_clean
+            or reg == real_ap
+            or reg.startswith(ap_clean + "/")
+            or reg.startswith(real_ap + "/")
+            for reg in registered
+        ):
             continue
         ver = None
-        info_plist = Path(ap) / "Info.plist"
+        info_plist = Path(ap_clean) / "Info.plist"
         if info_plist.exists():
             try:
                 ver = plistlib.loads(info_plist.read_bytes()).get("MobileAssetProperties", {}).get("Build")
             except Exception:
                 ver = None
-        kib = du_kib(Path(ap), timeout=du_timeout)
+        kib = du_kib(Path(ap_clean), timeout=du_timeout)
         orphans.append(
             {
-                "path": ap,
+                "path": ap_clean,
                 "version": ver,
                 "size_bytes": kib * 1024 if kib is not None else None,
             }
@@ -2380,6 +2419,18 @@ def evaluate_alerts(
     return new_alerts, new_state
 
 
+def filter_notifiable_alerts(
+    alerts: List[Dict[str, Any]],
+    t3_notif: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Filter alerts by optional notifications.t3.alertKeys allowlist."""
+    allowed = t3_notif.get("alertKeys")
+    if allowed is None:
+        return alerts
+    allowed_set = {str(k) for k in allowed}
+    return [a for a in alerts if str(a.get("key", "")).split(":", 1)[0] in allowed_set]
+
+
 def notify_t3_thread(
     config: Dict[str, Any],
     run_record: Dict[str, Any],
@@ -2527,7 +2578,8 @@ def execute_run(config_path: Path, apply: bool, notify: bool) -> Dict[str, Any]:
                     removed.append(res)
                 elif res["status"] == "failed":
                     failures.append(res)
-                    retained_worktrees.append(res)
+                    if not res.get("absent"):
+                        retained_worktrees.append(res)
                 elif res["status"] == "eligible":
                     eligible_preview.append(res)
                     retained_worktrees.append(res)
@@ -2553,7 +2605,8 @@ def execute_run(config_path: Path, apply: bool, notify: bool) -> Dict[str, Any]:
                     removed.append(res)
                 elif res["status"] == "failed":
                     failures.append(res)
-                    retained_worktrees.append(res)
+                    if not res.get("absent"):
+                        retained_worktrees.append(res)
                 elif res["status"] == "eligible":
                     eligible_preview.append(res)
                     retained_worktrees.append(res)
@@ -2710,14 +2763,16 @@ def execute_run(config_path: Path, apply: bool, notify: bool) -> Dict[str, Any]:
         finish_rec["alerts_triggered"] = [a["message"] for a in new_alerts]
 
         if notify:
-            if new_alerts:
-                sent, detail = notify_t3_thread(config, finish_rec, new_alerts, env)
+            t3_notif = (config.get("notifications") or {}).get("t3") or {}
+            notifiable = filter_notifiable_alerts(new_alerts, t3_notif)
+            if notifiable:
+                sent, detail = notify_t3_thread(config, finish_rec, notifiable, env)
                 finish_rec["notified"] = sent
                 finish_rec["notify_detail"] = detail
                 if sent:
                     write_json_private(alert_state_path, next_alert_state)
             else:
-                # Persist cleared alert buckets (e.g. free space recovered >= 25 GiB)
+                # Persist cleared or log-only alert buckets without waking T3
                 write_json_private(alert_state_path, next_alert_state)
 
         append_jsonl_private(record_path, finish_rec)
