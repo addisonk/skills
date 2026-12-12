@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import plistlib
 import socket
 import sqlite3
 import subprocess
@@ -608,6 +609,62 @@ class DiskCleanupRunnerTest(unittest.TestCase):
             self.assertEqual(res_busy["status"], "skipped_active_install")
             res_dry = dc.run_npm_cache(cfg, [], False, {}, 30)
             self.assertEqual(res_dry["status"], "eligible_for_clean")
+
+    def test_inventory_orphaned_simulator_assets_parses_nsurl_dict_paths(self):
+        a1 = self.root / "sim/active.asset"
+        a2 = self.root / "sim/orphan.asset"
+        a1.mkdir(parents=True)
+        a2.mkdir(parents=True)
+        plist = self.root / "images.plist"
+        plist.write_bytes(plistlib.dumps({
+            "images": [
+                {"path": {"relative": f"file://{a1}/AssetData/"}},
+            ]
+        }))
+        orphans = dc.inventory_orphaned_simulator_assets(
+            30, images_plist=plist, asset_paths=[str(a1), str(a2)]
+        )
+        self.assertEqual([o["path"] for o in orphans], [str(a2)])
+
+    def test_filter_notifiable_alerts_respects_alert_keys(self):
+        alerts = [
+            {"key": "large_checkout:/tmp/a", "message": "big"},
+            {"key": "low_free", "message": "low"},
+            {"key": "failures", "message": "fail"},
+        ]
+        # Default (no alertKeys) returns all
+        self.assertEqual(len(dc.filter_notifiable_alerts(alerts, {})), 3)
+        # Allowlist filters out large_checkout
+        filtered = dc.filter_notifiable_alerts(alerts, {"alertKeys": ["low_free", "failures"]})
+        self.assertEqual([a["key"] for a in filtered], ["low_free", "failures"])
+
+    def test_concurrent_unrelated_branch_creation_does_not_fail_post_removal(self):
+        wt = self.home / ".t3/worktrees/demo/t3-conc"
+        _, primary, _ = make_repo_with_worktree(self.root / "git_c", wt, branch="feat/target")
+        con = create_t3_db(self.home / ".t3/userdata/statev2.sqlite")
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?,?)",
+            ("t1", "p1", "Demo", "2026-01-01T00:00:00Z", None, None,
+             json.dumps({"worktreePath": str(wt), "settledOverride": "settled", "unsettledAt": None})),
+        )
+        con.commit()
+        con.close()
+
+        real_run = dc.run_cmd
+
+        def side_effect_run(argv, **kwargs):
+            res = real_run(argv, **kwargs)
+            if "worktree" in argv and "remove" in argv and res[0] == 0:
+                # Simulate another agent creating an unrelated branch concurrently
+                git(primary, "branch", "feat/concurrent-other", "main")
+            return res
+
+        cfg_path = self.write_config({"codex": {"enabled": False}})
+        with mock.patch.object(dc, "run_cmd", side_effect=side_effect_run):
+            res = dc.execute_run(cfg_path, apply=True, notify=False)
+        self.assertEqual(res["failures"], [])
+        self.assertEqual(len(res["removed"]), 1)
+        self.assertTrue(res["removed"][0]["branch_refs_intact"])
 
 
 if __name__ == "__main__":
