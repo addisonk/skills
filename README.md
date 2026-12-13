@@ -19,6 +19,7 @@ Open-source skills for AI coding agents.
 | [presentational-components](presentational-components) | Build props-only React components and polished primitives with domain-focused hooks |
 | [product-md](product-md) | Generate or re-sync an evidence-bounded PRODUCT.md for teammates and agents |
 | [realtalk](realtalk) | Audit completed agent work against concrete git, PR, artifact, and process evidence |
+| [remove-dead-code](remove-dead-code) | Staged, context-safe dead code, unused export/package, and agent doc sediment removal with lock-in guards |
 | [research-collector](research-collector) | Build a curated, deduplicated, semantically indexed corpus of prior art |
 | [simulator-queue](simulator-queue) | Share one FIFO native verification queue across apps and worktrees on a Mac |
 | [simple-copy](simple-copy) | Write or edit clear reports, emails, posts, messages, articles, and interface copy |
