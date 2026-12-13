@@ -24,6 +24,7 @@ Open-source skills for AI coding agents.
 | [simulator-queue](simulator-queue) | Share one FIFO native verification queue across apps and worktrees on a Mac |
 | [simple-copy](simple-copy) | Write or edit clear reports, emails, posts, messages, articles, and interface copy |
 | [slack-message](slack-message) | Draft, send, or edit casual, concise Slack messages |
+| [speed-up-ci](speed-up-ci) | Measure, speed up, and trim GitHub Actions CI workflows and heavy repository checkouts without weakening checks |
 | [steve-jobs-product-design](steve-jobs-product-design) | Audit product decisions and experiences using Steve Jobs' design principles |
 | [task-orchestrator-loop](task-orchestrator-loop) | Drive implementation through verification, review, fixes, and re-review |
 | [test-desiderata](test-desiderata) | Evaluate and write tests using Kent Beck's 12 test desiderata |
