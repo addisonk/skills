@@ -36,6 +36,11 @@ eligibility checks and machine-specific protections to each exact candidate.
   (`mode=ro`) for ownership databases, with WAL/SHM accessible. Do not use
   `immutable=1` on a running app's database: recent ownership changes may exist
   only in the WAL. An unreadable or inconsistent view blocks retirement.
+  When the app has closed a WAL database and removed its `-wal`/`-shm`,
+  a `mode=ro` open fails with "unable to open database file" (it cannot
+  create the `-shm`). Then read a private copy instead, and use it only if
+  the file's mtime and size stayed the same and no `-wal` appeared while
+  copying.
 - **A suffix does not establish uniqueness or reproducibility.** Keep app
   archives, app-build dSYMs, recordings, and unique test results protected.
   A third-party symbol bundle inside generated dependencies can follow the

@@ -667,5 +667,67 @@ class DiskCleanupRunnerTest(unittest.TestCase):
         self.assertTrue(res["removed"][0]["branch_refs_intact"])
 
 
+class CodexStateSnapshotTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "state_5.sqlite"
+        con = sqlite3.connect(str(self.db))
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute(
+            "CREATE TABLE threads (id TEXT, cwd TEXT, updated_at TEXT, archived INTEGER, "
+            "is_pinned INTEGER, title TEXT)"
+        )
+        con.execute(
+            "CREATE TABLE thread_attachments (thread_id TEXT, attachment_type TEXT, "
+            "identity_key TEXT, payload TEXT)"
+        )
+        con.execute("INSERT INTO threads VALUES ('t1', '/tmp/wt', '2026-12-13T00:00:00Z', 0, 0, 'One')")
+        con.execute("INSERT INTO thread_attachments VALUES ('t1', 'worktree', '/tmp/wt', '{}')")
+        con.commit()
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        con.close()
+        # Codex's bundled SQLite deletes its sidecars on close; Apple's keeps
+        # them (persistent WAL), so remove them to reproduce Codex's state.
+        for suffix in ("-wal", "-shm"):
+            Path(f"{self.db}{suffix}").unlink(missing_ok=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_checkpointed_wal_db_without_sidecars_reads_through_snapshot(self):
+        self.assertFalse(Path(f"{self.db}-wal").exists())
+        self.assertFalse(Path(f"{self.db}-shm").exists())
+        with self.assertRaises(sqlite3.OperationalError):
+            sqlite3.connect(f"file:{self.db}?mode=ro", uri=True).execute("SELECT 1 FROM threads")
+
+        state, err = dc.load_codex_state(self.db)
+
+        self.assertIsNone(err)
+        self.assertEqual(list(state["threads"]), ["t1"])
+        self.assertEqual(state["attachments"][0]["identity_key"], "/tmp/wt")
+        self.assertFalse(Path(f"{self.db}-shm").exists(), "must not create sidecars on the live db")
+
+    def test_live_writer_reads_wal_directly(self):
+        writer = sqlite3.connect(str(self.db))
+        try:
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("INSERT INTO threads VALUES ('t2', '/tmp/wt2', '2026-12-13T00:00:00Z', 0, 0, 'Two')")
+            writer.commit()
+            with mock.patch.object(dc, "_query_codex_snapshot") as snap:
+                state, err = dc.load_codex_state(self.db)
+            snap.assert_not_called()
+            self.assertIsNone(err)
+            self.assertEqual(sorted(state["threads"]), ["t1", "t2"])
+        finally:
+            writer.close()
+
+    def test_db_changing_during_snapshot_fails_closed(self):
+        stats = iter([(1, 100), (2, 100)])
+        with mock.patch.object(dc, "_snapshot_stat", side_effect=lambda _p: next(stats)):
+            state, err = dc.load_codex_state(self.db)
+        self.assertIsNone(state)
+        self.assertEqual(err, "Codex sqlite changed during snapshot")
+
+
 if __name__ == "__main__":
     unittest.main()
