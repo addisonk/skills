@@ -27,6 +27,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import unquote, urlparse
@@ -461,14 +462,67 @@ def load_t3_state(db_path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str
         con.close()
 
 
+def _sqlite_sidecar_paths(db_path: Path) -> List[Path]:
+    return [Path(f"{db_path}-wal"), Path(f"{db_path}-shm")]
+
+
+def _snapshot_stat(db_path: Path) -> Tuple[int, int]:
+    st = db_path.stat()
+    return st.st_mtime_ns, st.st_size
+
+
+def _query_codex_snapshot(db_path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Read a private copy of a fully checkpointed WAL database.
+
+    A read-only connection cannot create the -shm file that a WAL database
+    needs, so it fails with "unable to open database file" whenever the app
+    has closed the database and removed its sidecars. With no -wal file, the
+    main file holds every committed change, so a copy taken while the file
+    stays unchanged (same mtime and size, still no -wal) is a consistent view.
+    Any change during the copy fails closed.
+    """
+    if any(p.exists() for p in _sqlite_sidecar_paths(db_path)):
+        return None, "Codex sqlite snapshot skipped: WAL sidecars present"
+    try:
+        before = _snapshot_stat(db_path)
+        with tempfile.TemporaryDirectory(prefix="disk-cleanup-codex-") as tmp:
+            copy_path = Path(tmp) / db_path.name
+            shutil.copyfile(db_path, copy_path)
+            after = _snapshot_stat(db_path)
+            if before != after or any(p.exists() for p in _sqlite_sidecar_paths(db_path)):
+                return None, "Codex sqlite changed during snapshot"
+            con = sqlite3.connect(str(copy_path), timeout=10)
+            try:
+                return _query_codex_state(con)
+            finally:
+                con.close()
+    except (OSError, sqlite3.Error) as exc:
+        return None, f"Codex sqlite snapshot error: {exc}"
+
+
 def load_codex_state(db_path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """Load Codex threads and worktree attachments read-only."""
+    """Load Codex threads and worktree attachments read-only.
+
+    Reads the live database with a normal read-only connection (so WAL
+    contents are seen). If that cannot open because the WAL sidecars are
+    gone, falls back to a verified private snapshot.
+    """
     if not db_path.exists():
         return None, None
     try:
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
     except sqlite3.Error as exc:
         return None, f"cannot open Codex sqlite read-only: {exc}"
+    try:
+        state, err = _query_codex_state(con)
+    finally:
+        con.close()
+    if err and "unable to open database file" in err:
+        return _query_codex_snapshot(db_path)
+    return state, err
+
+
+def _query_codex_state(con: sqlite3.Connection) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     try:
         tables = {
             r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -518,8 +572,6 @@ def load_codex_state(db_path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[
         return {"threads": threads, "attachments": attachments}, None
     except sqlite3.Error as exc:
         return None, f"Codex sqlite query error: {exc}"
-    finally:
-        con.close()
 
 
 # ---------------------------------------------------------------------------
