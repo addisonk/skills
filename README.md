@@ -12,6 +12,7 @@ Open-source skills for AI coding agents.
 | [dieter-rams-design](dieter-rams-design) | Audit product design using Dieter Rams' 10 principles |
 | [disk-cleanup](disk-cleanup) | Reclaim verified disposable developer and media disk space, with per-machine recurring setup |
 | [e2e-test](e2e-test) | Verify web and Expo iOS user flows end to end and publish a shareable HTML QA report |
+| [feature-parity](feature-parity) | Plan and verify feature coverage across apps, APIs, agent tools, and public docs |
 | [html-report](html-report) | Create evidence-bounded, scannable HTML reports with optional CDN publishing |
 | [iframely](iframely) | Integrate and troubleshoot Iframely hosted APIs, responsive embeds, URL metadata, and CMS workflows |
 | [im-a-product-designer](im-a-product-designer) | Speak to a product designer or PM for the rest of the session, including while they run backend work |
