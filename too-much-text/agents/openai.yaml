@@ -1,0 +1,4 @@
+interface:
+  display_name: "Too Much Text"
+  short_description: "Cut excess UI copy and simplify the design"
+  default_prompt: "Use $too-much-text to clean up the current design so the next action is obvious."
