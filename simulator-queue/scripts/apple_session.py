@@ -171,6 +171,7 @@ def session(app=None, worktree=None, state=STATE, wait_seconds=1800):
     lease_fd = private_fd(state / 'native-session.lock')
     fcntl.flock(ticket_fd, fcntl.LOCK_EX)
     owned = False
+    _completed = False
     try:
         with guard(state):
             counter = state / 'sequence.json'
@@ -206,6 +207,7 @@ def session(app=None, worktree=None, state=STATE, wait_seconds=1800):
         print(f"Simulator owner: {ticket['app']} ({ticket['worktree']})", file=sys.stderr, flush=True)
         try:
             yield _current
+            _completed = True
         finally:
             _depth = 0
             _current = None
@@ -215,6 +217,14 @@ def session(app=None, worktree=None, state=STATE, wait_seconds=1800):
                 owner = read(state / 'owner.json')
                 # CLI children can outlive their parent. Never silently hand over.
                 if not group_alive(owner.get('pgid')):
+                    if owner['id'] != token:
+                        raise RuntimeError('Queue ownership changed during cleanup.')
+                    # A detached build service (e.g. ibtoold) may still hold
+                    # duplicates. Only a drained, supervised CLI group can
+                    # explicitly unlock those shared open-file descriptions.
+                    if owner.get('pgid') and _completed:
+                        fcntl.flock(lease_fd, fcntl.LOCK_UN)
+                        fcntl.flock(ticket_fd, fcntl.LOCK_UN)
                     (state / 'owner.json').unlink()
             ticket_path.unlink(missing_ok=True)
         os.close(lease_fd)

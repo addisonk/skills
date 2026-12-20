@@ -110,6 +110,23 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(first.wait(timeout=5), 0)
         self.assertEqual(second.wait(timeout=5), 0)
 
+    def test_detached_build_service_cannot_keep_completed_lease(self):
+        # Simulate ibtoold inheriting the CLI's descriptors and detaching.
+        stop = self.root / 'stop'
+        ready = self.root / 'ready'
+        daemon = (f'import pathlib,time; pathlib.Path({str(ready)!r}).touch(); end=time.monotonic()+8; '
+                  f'p=pathlib.Path({str(stop)!r})\nwhile time.monotonic()<end and not p.exists(): time.sleep(.02)')
+        code = (f'import subprocess,sys; subprocess.Popen([sys.executable,"-c",{daemon!r}], '
+                'start_new_session=True, close_fds=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)')
+        try:
+            first = self.launch('compile assets', code)
+            self.assertEqual(first.wait(timeout=4), 0)
+            self.until(ready.exists)
+            self.assertFalse(queue.snapshot(self.state)['legacy_owner_unknown'])
+            self.assertEqual(self.launch('next', 'pass', wait=.4).wait(timeout=3), 0)
+        finally:
+            stop.touch()
+
     def test_inherited_nested_wrapper_does_not_deadlock(self):
         nested = [sys.executable, str(SCRIPT), '--state', str(self.state), 'run', '--app', 'nested', '--', sys.executable, '-c', 'print("nested ok")']
         code = f'import os,subprocess; subprocess.run({nested!r},pass_fds=(int(os.environ["APPLE_SESSION_FD"]),),check=True)'
