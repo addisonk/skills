@@ -31,6 +31,7 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import unquote, urlparse
+from xml.parsers.expat import ExpatError
 
 
 DEFAULT_LIMITS = {
@@ -1937,6 +1938,180 @@ def run_project_registered_caches(
     return results
 
 
+def codex_build_intermediates(config: Dict[str, Any]):
+    """Discover only real directories below Codex's dated per-thread folders."""
+    home = Path.home()
+    root = home / ".codex/visualizations"
+    if not root.exists() or root.resolve() != root:
+        return
+    device = home.stat().st_dev
+    for parent, dirs, files in os.walk(root, followlinks=False):
+        path = Path(parent)
+        depth = len(path.relative_to(root).parts)
+        if "Build" in dirs and "info.plist" in files:
+            dirs.clear()  # Never descend into products, dependencies or logs.
+            if depth > 4 and os.path.lexists(path / "Build/Intermediates.noindex"):
+                yield path / "Build/Intermediates.noindex"
+            continue
+        allowed = []
+        for name in dirs:
+            if depth < 4 and not re.fullmatch(
+                (r"\d{4}", r"\d{2}", r"\d{2}", r"[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}")[depth], name
+            ):
+                continue
+            if name.startswith(".") or name.lower().endswith(FORBID_EXTS + (".app", ".noindex")):
+                continue
+            child = path / name
+            st = child.lstat()
+            if (stat.S_ISDIR(st.st_mode) and st.st_dev == device and st.st_uid == os.getuid()
+                    and not is_protected_path(child, config)):
+                allowed.append(name)
+        dirs[:] = allowed
+
+
+def is_xcode_intermediate(path: Path) -> bool:
+    """Conservatively recognize compiler outputs, including generated asset icons."""
+    if len(path.parts) < 2 or any(part.startswith(".") for part in path.parts):
+        return False
+    if path.parts[0] == "XCBuildData" and not path.suffix:
+        return ((path.parent.name == "attachments" and bool(re.fullmatch(r"[0-9a-f]{32}", path.name)))
+                or (path.parts[1] == "PIFCache" and path.name.endswith("-json")))
+    if path.suffix.lower() in {
+        ".o", ".stringsdata", ".dia", ".d", ".swiftconstvalues", ".swiftdeps", ".strings",
+        ".h", ".swiftmodule", ".hmap", ".plist", ".swiftconstvaluesfilelist", ".swiftfilelist",
+        ".linkfilelist", ".swiftdoc", ".dat", ".swiftsourceinfo", ".dependencystaticmetadatafilelist",
+        ".dependencymetadatafilelist", ".modulemap", ".priors", ".msgpack", ".pcm", ".dep",
+        ".xcent", ".der", ".timestamp", ".plist_thinned", ".car", ".dylib",
+    }:
+        return True
+    if path.name in {"assetcatalog_dependencies_thinned", "assetcatalog_signature",
+                     "assetcatalog_dependencies", "all-product-headers.yaml"}:
+        return True
+    if path.parts[0] == "XCBuildData":
+        return path.name in {"build.db", "prior-build-descriptions.txt", "target-graph.txt",
+                             "manifest.json", "build-request.json"}
+    if path.parent.name == "DerivedSources":
+        return path.name == "resource_bundle_accessor.swift" or path.match("Generated*Symbols*.swift")
+    if path.match("assetcatalog_output/*/AppIcon*.png"):
+        return True
+    if path.name.endswith((".abi.json", "-OutputFileMap.json", "_const_extract_protocols.json", ".pcm.tmp")):
+        return True
+    if "Objects-normal" in path.parts:
+        return (path.parent.name == "Binary" and not path.suffix) or bool(
+            re.fullmatch(r"(sources|supplementaryOutputs|outputs|index-unit-outputs|.+-dependencies)-\d+(?:\.json)?", path.name)
+        )
+    return bool(re.fullmatch(r".+-(DebugDylibInstallName|DebugDylibPath|ExecutorLinkFileList)-normal-\w+\.txt", path.name))
+
+
+def inspect_codex_intermediates(inter: Path, config: Dict[str, Any], cutoff: float) -> Tuple[int, int]:
+    """Validate the DerivedData layout and every entry. Return inode and allocated bytes."""
+    home = Path.home()
+    device = home.stat().st_dev
+    uid = os.getuid()
+    if inter.resolve() != inter or is_protected_path(inter, config):
+        raise ValueError("redirected or protected path")
+    for parent in inter.relative_to(home).parents:
+        st = (home / parent).lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or st.st_dev != device:
+            raise ValueError("unsafe ancestor")
+    meta = inter.parent.parent / "info.plist"
+    st = meta.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_dev != device or st.st_size > 65536:
+        raise ValueError("unsafe DerivedData metadata")
+    if st.st_mtime >= cutoff:
+        raise ValueError("recent DerivedData metadata")
+    with meta.open("rb") as fh:
+        info = plistlib.load(fh)
+    workspace = info.get("WorkspacePath") if isinstance(info, dict) else None
+    if (not isinstance(workspace, str) or not os.path.isabs(workspace)
+            or not workspace.endswith((".xcodeproj", ".xcworkspace"))
+            or is_protected_path(Path(workspace), config)):
+        raise ValueError("unknown or protected Xcode workspace")
+    for protected in config.get("protectedPaths", []):
+        if inter in expand(protected).parents:
+            raise ValueError("contains protected path")
+    tokens = [s.strip().lower() for s in config.get("protectedPathSubstrings", []) if s.strip()]
+    pending = [inter]
+    root_stat = inter.lstat()
+    if not stat.S_ISDIR(root_stat.st_mode):
+        raise ValueError("invalid intermediates directory")
+    size = 0
+    found_db = False
+    while pending:
+        path = pending.pop()
+        st = path.lstat()
+        if st.st_uid != uid or st.st_dev != device or stat.S_ISLNK(st.st_mode):
+            raise ValueError("unsafe owner, mount or symlink")
+        if st.st_mtime >= cutoff:
+            raise ValueError("recent build activity")
+        if (path.name.lower().endswith(FORBID_EXTS + (".app",)) or path.name.lower() in FORBID_DIR_NAMES
+                or any(token in str(path).lower() for token in tokens)):
+            raise ValueError("protected artifact")
+        if stat.S_ISDIR(st.st_mode):
+            pending.extend(path.iterdir())
+        elif stat.S_ISREG(st.st_mode) and is_xcode_intermediate(path.relative_to(inter)):
+            if path == inter / "XCBuildData/build.db":
+                found_db = True
+            size += st.st_blocks * 512
+        else:
+            raise ValueError("unrecognized intermediate: " + str(path.relative_to(inter)))
+    if not found_db:
+        raise ValueError("missing Xcode build database")
+    return root_stat.st_ino, size
+
+
+def run_codex_intermediates(
+    config: Dict[str, Any],
+    limits: Dict[str, Any],
+    procs: List[Tuple[str, str]],
+    apply: bool,
+) -> List[Dict[str, Any]]:
+    if (config.get("caches") or {}).get("cleanCodexVisualizationIntermediates") is not True:
+        return []
+    cutoff = time.time() - max(7, limits["cacheAgeDays"]) * 86400
+    results = []
+    try:
+        candidates = sorted(codex_build_intermediates(config))
+    except OSError as exc:
+        return [{"status": "failed", "error": str(exc)}]
+    for inter in candidates:
+        entry = {"path": str(inter), "status": "retained"}
+        results.append(entry)
+        try:
+            if any_build_process_running(procs):
+                raise ValueError("build process active")
+            identity = inspect_codex_intermediates(inter, config, cutoff)
+            entry["size_bytes"] = identity[1]
+            clean, reason = lsof_is_clean(inter)
+            if not clean:
+                raise ValueError(reason)
+            if not apply:
+                entry["status"] = "eligible"
+                continue
+            ok, current = get_running_processes()
+            if not ok or any_build_process_running(current) or not lsof_is_clean(inter)[0]:
+                raise ValueError("cannot verify inactivity")
+            volume = config.get("volume", "/System/Volumes/Data")
+            before, _ = df_volume_kib(volume)
+            if (not shutil.rmtree.avoids_symlink_attacks
+                    or inspect_codex_intermediates(inter, config, cutoff) != identity):
+                raise ValueError("unsafe or changed directory")
+        except (OSError, RuntimeError, ValueError, ExpatError, plistlib.InvalidFileException) as exc:
+            entry["reason"] = str(exc)
+            continue
+        try:
+            shutil.rmtree(inter)
+            after, _ = df_volume_kib(volume)
+            if before is not None and after is not None:
+                entry["df_delta_bytes"] = (after - before) * 1024
+            if os.path.lexists(inter):
+                raise OSError("intermediates still present")
+            entry["status"] = "removed"
+        except OSError as exc:
+            entry.update(status="failed", error=str(exc))
+    return results
+
+
 def run_xcodebuildmcp_intermediates(
     config: Dict[str, Any],
     limits: Dict[str, Any],
@@ -2700,7 +2875,9 @@ def execute_run(config_path: Path, apply: bool, notify: bool) -> Dict[str, Any]:
                 eligible_preview.append({"category": "agent_cache_folder", **item})
 
         # 6. Safe regenerable caches (>7d)
+        codex_intermediates = run_codex_intermediates(config, limits, procs, effective_apply)
         for cat, items in (
+            ("codex_visualization_intermediates", codex_intermediates),
             ("project_registered_cache", run_project_registered_caches(config, limits, procs, effective_apply)),
             ("xcodebuildmcp_intermediates", run_xcodebuildmcp_intermediates(config, limits, procs, effective_apply)),
             ("node_compile_cache", run_node_compile_cache(config, limits, effective_apply)),
@@ -2800,6 +2977,7 @@ def execute_run(config_path: Path, apply: bool, notify: bool) -> Dict[str, Any]:
                 "recovery_sizes": recovery_sizes,
                 "recovery_total_bytes": sum(recovery_sizes.values()),
                 "extra_roots": extra_inventory,
+                "codex_intermediates_retained": [i for i in codex_intermediates if i["status"] == "retained"],
                 "claude_subagent_worktrees": claude_subagents,
                 "orphaned_simulator_assets": orphaned_sim,
                 "scheduled_worktree_tasks": (t3_state or {}).get("scheduled_worktree_tasks", []),

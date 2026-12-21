@@ -48,6 +48,21 @@ and recent caches intact. Inspect large Codex storage categories read-only to
 explain growth; preserve packages, local automations, worktree recovery, and all
 conversation/history/state files.
 
+### Codex visualization builds
+
+For a host that stores Xcode builds under `~/.codex/visualizations`, add that
+path to `inventoryRoots` to track its total size. To opt in to cleanup, set
+`caches.cleanCodexVisualizationIntermediates` to `true` in the private config.
+Preview the runner without `--apply` first. Check `eligible_preview` and
+`inventory.codex_intermediates_retained` in the run record.
+
+Only `Build/Intermediates.noindex` in verified Xcode DerivedData directories
+under dated thread folders is eligible. Require inactive builds, no open
+files, recognized compiler output, and a minimum age of seven days for both
+the workspace metadata and the entire subtree. Honor longer host retention.
+Leave products, logs, symbols, source packages, and visual evidence in place.
+Keep the entire candidate when any check fails.
+
 ## Simulator runtimes
 
 Before simulator operations, inspect the machine-wide Apple session queue. On a

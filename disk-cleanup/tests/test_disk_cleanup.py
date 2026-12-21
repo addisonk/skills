@@ -729,5 +729,111 @@ class CodexStateSnapshotTest(unittest.TestCase):
         self.assertEqual(err, "Codex sqlite changed during snapshot")
 
 
+class CodexIntermediatesTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        self.derived = self.home / ".codex/visualizations/2026/12/11/01a26429-f007-7a91-aae4-650c9f001f4c/test/derived"
+        self.inter = self.derived / "Build/Intermediates.noindex"
+        self.db = self.inter / "XCBuildData/build.db"
+        self.db.parent.mkdir(parents=True)
+        self.db.write_bytes(b"fixture")
+        (self.derived / "info.plist").write_bytes(plistlib.dumps({"WorkspacePath": "/src/Test.xcodeproj"}))
+        self.product = self.derived / "Build/Products/Test.app"
+        self.product.mkdir(parents=True)
+        self.config = {"caches": {"cleanCodexVisualizationIntermediates": True}}
+        for patch in (mock.patch.object(Path, "home", return_value=self.home),
+                      mock.patch.object(dc, "get_running_processes", return_value=(True, [])),
+                      mock.patch.object(dc, "df_volume_kib", return_value=(100, 200)),
+                      mock.patch.object(dc, "lsof_is_clean", return_value=(True, ""))):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.age()
+
+    def age(self):
+        old = time.time() - 8 * 86400
+        for p in [self.derived / "info.plist", self.inter, *self.inter.rglob("*")]:
+            if not p.is_symlink():
+                os.utime(p, (old, old))
+
+    def cleanup(self, apply=True, procs=None):
+        return dc.run_codex_intermediates(self.config, dc.DEFAULT_LIMITS, procs or [], apply)
+
+    def test_opt_in_preview_and_narrow_removal(self):
+        self.assertEqual(dc.run_codex_intermediates({}, dc.DEFAULT_LIMITS, [], True), [])
+        (self.inter / "Digg.build/assetcatalog_output/thinned").mkdir(parents=True)
+        (self.inter / "Digg.build/assetcatalog_output/thinned/AppIcon60x60.png").touch()
+        self.age()
+        self.assertEqual(self.cleanup(False)[0]["status"], "eligible")
+        self.assertTrue(self.db.exists())
+        self.assertEqual(self.cleanup()[0]["status"], "removed")
+        self.assertFalse(self.inter.exists())
+        self.assertTrue(self.product.exists())
+        self.assertTrue((self.derived / "info.plist").exists())
+        self.assertEqual(self.cleanup(), [])
+
+    def test_week_minimum_and_recent_workspace_metadata(self):
+        two_days_ago = time.time() - 2 * 86400
+        os.utime(self.db, (two_days_ago, two_days_ago))
+        result = dc.run_codex_intermediates(self.config, {"cacheAgeDays": 1}, [], True)
+        self.assertEqual(result[0]["status"], "retained")
+        self.age()
+        (self.derived / "info.plist").touch()
+        self.assertEqual(self.cleanup()[0]["status"], "retained")
+        self.assertTrue(self.db.exists())
+
+    def test_recent_nested_file_and_unknown_content(self):
+        self.db.touch()
+        self.assertEqual(self.cleanup()[0]["status"], "retained")
+        for name in ("proof.png", "clip.mov", "test.xcresult", "App.dSYM", "notes.txt", ".env"):
+            with self.subTest(name=name):
+                file = self.inter / name
+                file.touch()
+                self.age()
+                self.assertEqual(self.cleanup()[0]["status"], "retained")
+                file.unlink()
+        self.assertTrue(self.db.exists())
+
+    def test_protected_workspace_and_nested_path(self):
+        self.config["protectedPathSubstrings"] = ["test.xcodeproj"]
+        self.assertEqual(self.cleanup()[0]["status"], "retained")
+        self.config["protectedPathSubstrings"] = []
+        self.config["protectedPaths"] = [str(self.db)]
+        self.assertEqual(self.cleanup()[0]["status"], "retained")
+        self.assertTrue(self.db.exists())
+
+    def test_symlink_and_bad_metadata(self):
+        (self.inter / "link.o").symlink_to(self.db)
+        self.age()
+        self.assertEqual(self.cleanup()[0]["status"], "retained")
+        (self.inter / "link.o").unlink()
+        self.age()
+        (self.derived / "info.plist").write_bytes(b"<?xml bad")
+        self.age()
+        self.assertEqual(self.cleanup()[0]["status"], "retained")
+        outside = self.home / "elsewhere"
+        self.derived.rename(outside)
+        self.derived.symlink_to(outside)
+        self.assertEqual(self.cleanup(), [])
+        self.assertTrue(self.db.exists())
+
+    def test_busy_or_changed_during_checks(self):
+        self.assertEqual(self.cleanup(procs=[("xcodebuild", "")])[0]["status"], "retained")
+        dc.get_running_processes.return_value = (False, [])
+        self.assertEqual(self.cleanup()[0]["status"], "retained")
+        dc.get_running_processes.return_value = (True, [])
+        dc.lsof_is_clean.side_effect = [(True, ""), (False, "busy")]
+        self.assertEqual(self.cleanup()[0]["status"], "retained")
+
+        def write_during_check(path):
+            self.db.touch()
+            return True, ""
+
+        dc.lsof_is_clean.side_effect = write_during_check
+        self.assertEqual(self.cleanup()[0]["status"], "retained")
+        self.assertTrue(self.db.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
