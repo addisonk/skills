@@ -72,6 +72,12 @@ swap measurements. Compare against the preceding run when measurements match.
 Record bytes moved on the same volume separately from removals. Store metadata
 only. Exclude credentials, environment values, conversations, and log contents.
 
+If `ps` fails, check `process_check_failures` in the private finish record for the
+stage, time, elapsed milliseconds, timeout limit, and reason. Exit codes, signal
+numbers, and OS error numbers appear when applicable. The runner omits process
+arguments and raw errors. A failed or empty initial check disables removal for
+the run. A failed recheck preserves the affected cache.
+
 Report net free-space change separately from item sizes and concurrent activity.
 Record reclaimed bytes as unknown when they cannot be isolated. Track recurring
 checkout creation, downloads, cache regeneration, and recovery growth. Verify
