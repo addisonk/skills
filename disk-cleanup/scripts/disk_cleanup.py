@@ -241,11 +241,42 @@ def lsof_is_clean(target: Path, is_dir: bool = True, timeout: int = 300) -> Tupl
     return False, f"lsof uncertain (rc={rc})"
 
 
-def get_running_processes() -> Tuple[bool, List[Tuple[str, str]]]:
-    """Return (ok, [(comm_basename, full_args), ...])."""
-    rc, out, _ = run_cmd(["ps", "-axo", "comm=,args="], timeout=15)
-    if rc != 0:
+def get_running_processes(
+    check_failures: Optional[List[Dict[str, Any]]] = None,
+    stage: str = "initial",
+) -> Tuple[bool, List[Tuple[str, str]]]:
+    """Keep ps output private, including any partial output on failure."""
+    started = time.monotonic()
+    timeout = 15
+
+    def failed(reason: str, **details: Any) -> Tuple[bool, List[Tuple[str, str]]]:
+        if check_failures is not None:
+            check_failures.append({
+                "stage": stage,
+                "at": now_iso(),
+                "elapsed_ms": round((time.monotonic() - started) * 1000),
+                "timeout_seconds": timeout,
+                "reason": reason,
+                **details,
+            })
         return False, []
+
+    # run_cmd maps timeouts and OS errors to exit codes that ps could also return.
+    try:
+        result = subprocess.run(
+            ["ps", "-axo", "comm=,args="], capture_output=True, text=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        return failed("timeout")
+    except OSError as exc:
+        return failed("os_error", errno=exc.errno)
+    except UnicodeDecodeError:
+        return failed("decode_error")
+    if result.returncode < 0:
+        return failed("signal", signal=-result.returncode)
+    if result.returncode:
+        return failed("exit", exit_code=result.returncode)
+    out = result.stdout
     procs: List[Tuple[str, str]] = []
     for line in out.splitlines():
         stripped = line.strip()
@@ -255,6 +286,8 @@ def get_running_processes() -> Tuple[bool, List[Tuple[str, str]]]:
         comm = Path(parts[0]).name
         args = parts[1] if len(parts) > 1 else parts[0]
         procs.append((comm, args))
+    if not procs:
+        return failed("empty_output")
     return True, procs
 
 
@@ -1832,6 +1865,7 @@ def run_project_registered_caches(
     limits: Dict[str, Any],
     procs: List[Tuple[str, str]],
     apply: bool,
+    check_failures: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     caches_cfg = config.get("caches") or {}
     marker_names = caches_cfg.get("projectRegisteredMarkerNames") or []
@@ -1915,7 +1949,7 @@ def run_project_registered_caches(
                     results.append(entry)
                     continue
                 # Recheck
-                ok_p, procs2 = get_running_processes()
+                ok_p, procs2 = get_running_processes(check_failures, "project_registered_cache")
                 clean_lsof2, _ = lsof_is_clean(dd, is_dir=True)
                 if not ok_p or any_build_process_running(procs2) or not clean_lsof2:
                     entry["reason"] = "became busy before removal"
@@ -2065,6 +2099,7 @@ def run_codex_intermediates(
     limits: Dict[str, Any],
     procs: List[Tuple[str, str]],
     apply: bool,
+    check_failures: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     if (config.get("caches") or {}).get("cleanCodexVisualizationIntermediates") is not True:
         return []
@@ -2088,7 +2123,7 @@ def run_codex_intermediates(
             if not apply:
                 entry["status"] = "eligible"
                 continue
-            ok, current = get_running_processes()
+            ok, current = get_running_processes(check_failures, "codex_visualization_intermediates")
             if not ok or any_build_process_running(current) or not lsof_is_clean(inter)[0]:
                 raise ValueError("cannot verify inactivity")
             volume = config.get("volume", "/System/Volumes/Data")
@@ -2117,6 +2152,7 @@ def run_xcodebuildmcp_intermediates(
     limits: Dict[str, Any],
     procs: List[Tuple[str, str]],
     apply: bool,
+    check_failures: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     caches_cfg = config.get("caches") or {}
     if not caches_cfg.get("cleanXcodeBuildMcpIntermediates", False):
@@ -2159,7 +2195,7 @@ def run_xcodebuildmcp_intermediates(
             entry["status"] = "eligible"
             results.append(entry)
             continue
-        ok_p, procs2 = get_running_processes()
+        ok_p, procs2 = get_running_processes(check_failures, "xcodebuildmcp_intermediates")
         clean_lsof2, _ = lsof_is_clean(inter, is_dir=True)
         if not ok_p or any_build_process_running(procs2) or not clean_lsof2:
             entry["reason"] = "became busy before removal"
@@ -2786,7 +2822,8 @@ def execute_run(config_path: Path, apply: bool, notify: bool) -> Dict[str, Any]:
         if codex_db_err:
             blockers.append(codex_db_err)
 
-        ok_procs, procs = get_running_processes()
+        check_failures: List[Dict[str, Any]] = []
+        ok_procs, procs = get_running_processes(check_failures)
         if not ok_procs:
             blockers.append("failed to enumerate running processes")
             effective_apply = False
@@ -2875,11 +2912,11 @@ def execute_run(config_path: Path, apply: bool, notify: bool) -> Dict[str, Any]:
                 eligible_preview.append({"category": "agent_cache_folder", **item})
 
         # 6. Safe regenerable caches (>7d)
-        codex_intermediates = run_codex_intermediates(config, limits, procs, effective_apply)
+        codex_intermediates = run_codex_intermediates(config, limits, procs, effective_apply, check_failures)
         for cat, items in (
             ("codex_visualization_intermediates", codex_intermediates),
-            ("project_registered_cache", run_project_registered_caches(config, limits, procs, effective_apply)),
-            ("xcodebuildmcp_intermediates", run_xcodebuildmcp_intermediates(config, limits, procs, effective_apply)),
+            ("project_registered_cache", run_project_registered_caches(config, limits, procs, effective_apply, check_failures)),
+            ("xcodebuildmcp_intermediates", run_xcodebuildmcp_intermediates(config, limits, procs, effective_apply, check_failures)),
             ("node_compile_cache", run_node_compile_cache(config, limits, effective_apply)),
             ("safe_cache_subdir", run_safe_cache_subdirs(config, limits, procs, effective_apply)),
         ):
@@ -2987,6 +3024,9 @@ def execute_run(config_path: Path, apply: bool, notify: bool) -> Dict[str, Any]:
             "alerts_triggered": [],
             "notified": False,
         }
+
+        if check_failures:
+            finish_rec["process_check_failures"] = check_failures
 
         alert_state = load_alert_state(alert_state_path)
         new_alerts, next_alert_state = evaluate_alerts(finish_rec, prev_finish, alert_state, thresholds)

@@ -153,6 +153,59 @@ class DiskCleanupRunnerTest(unittest.TestCase):
         path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
         return path
 
+    def test_process_failure_metadata_never_contains_command_output(self):
+        for result, reason, details in [
+            (PermissionError(13, "private"), "os_error", {"errno": 13}),
+            (UnicodeDecodeError("utf8", b"private", 0, 1, "private"), "decode_error", {}),
+            (subprocess.CompletedProcess([], -9, "private", "private"), "signal", {"signal": 9}),
+            (subprocess.CompletedProcess([], 124, "private", "private"), "exit", {"exit_code": 124}),
+            (subprocess.CompletedProcess([], 0, "  ", "private"), "empty_output", {}),
+        ]:
+            with self.subTest(reason=reason), mock.patch.object(subprocess, "run", side_effect=[result]):
+                failures = []
+                self.assertEqual(dc.get_running_processes(failures), (False, []))
+                self.assertEqual(len(failures), 1)
+                self.assertEqual(failures[0]["reason"], reason)
+                self.assertTrue(details.items() <= failures[0].items())
+                self.assertNotIn("private", json.dumps(failures))
+
+    def test_process_timeout_disables_apply_and_records_private_diagnostics(self):
+        sub = self.home / "Library/Caches/demo"
+        sub.mkdir(parents=True)
+        target = sub / "old"
+        target.write_text("fixture")
+        old = time.time() - 10 * 86400
+        os.utime(target, (old, old))
+        cfg = self.write_config({
+            "t3": {"enabled": False}, "codex": {"enabled": False},
+            "caches": {"safeSubdirs": [str(sub)]},
+        })
+        real_run = subprocess.run
+
+        def timeout_ps(argv, **kwargs):
+            if argv[0] == "ps":
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"], output=b"private-args", stderr=b"private-error")
+            return real_run(argv, **kwargs)
+
+        with mock.patch.object(subprocess, "run", side_effect=timeout_ps):
+            result = dc.execute_run(cfg, apply=True, notify=False)
+        self.assertTrue(target.exists())
+        self.assertEqual(result["removed"], [])
+        self.assertEqual(result["blockers"], ["failed to enumerate running processes"])
+        log = (self.cfg_dir / "runs.jsonl").read_text()
+        self.assertNotIn("private-args", log)
+        self.assertNotIn("private-error", log)
+        failure, = json.loads(log.splitlines()[-1])["process_check_failures"]
+        self.assertEqual(failure["reason"], "timeout")
+        self.assertEqual(failure["stage"], "initial")
+        self.assertEqual(failure["timeout_seconds"], 15)
+        self.assertGreaterEqual(failure["elapsed_ms"], 0)
+        self.assertTrue(failure["at"])
+
+        recovered = dc.execute_run(cfg, apply=True, notify=False)
+        self.assertNotIn("process_check_failures", recovered)
+        self.assertFalse(target.exists())
+
     def test_hostname_mismatch_blocks_all_mutations_and_dedupes_alert(self):
         wt = self.home / ".t3/worktrees/demo/t3-1"
         make_repo_with_worktree(self.root / "git", wt)
@@ -437,6 +490,21 @@ class DiskCleanupRunnerTest(unittest.TestCase):
             "codex": {"enabled": False},
             "caches": {"projectRegisteredMarkerNames": [".cache-owner.json"]},
         })
+        real_run = subprocess.run
+        checks = iter([0, 1])
+
+        def fail_recheck(argv, **kwargs):
+            if argv[0] == "ps":
+                return subprocess.CompletedProcess(argv, next(checks), "idle idle", "")
+            return real_run(argv, **kwargs)
+
+        with mock.patch.object(subprocess, "run", side_effect=fail_recheck):
+            blocked = dc.execute_run(cfg_path, apply=True, notify=False)
+        self.assertTrue(dd.exists())
+        failure, = blocked["process_check_failures"]
+        self.assertEqual(failure["stage"], "project_registered_cache")
+        self.assertEqual(failure["exit_code"], 1)
+
         with mock.patch.object(dc, "any_build_process_running", return_value=False):
             res = dc.execute_run(cfg_path, apply=True, notify=False)
         self.assertFalse(dd.exists())
